@@ -13,6 +13,8 @@
 #include "openvino/core/parallel.hpp"
 #include "openvino/runtime/intel_npu/remote_properties.hpp"
 #include "openvino/runtime/shared_buffer.hpp"
+#include "openvino/util/memory.hpp"
+#include "openvino/util/mmap_object.hpp"
 #include "orc.hpp"
 #include "serialization.hpp"
 #include "util.hpp"
@@ -187,11 +189,15 @@ void ov::npuw::weights::TransformationWeightContextIDMapper::insert_mapping(UID_
 ov::weight_sharing::WeightBuffer ov::npuw::weights::WeightSharingContextAccessor::create_shared_buffer(
     ov::weight_sharing::DataID source_id,
     std::size_t size) {
-    // Create page aligned buffer to satisfy further GPU-NPU memory sharing requirements
-    auto raw = std::make_shared<ov::AlignedBuffer>(size, ov::util::get_system_page_size());
+    // Create page aligned buffer to satisfy further GPU-NPU memory sharing requirements.
+    // The allocation is rounded up to whole pages: a consumer importing the buffer maps whole pages
+    // (the GPU maps align_size_up(size, page_size) bytes), which must not reach past the allocation.
+    // The exposed size stays exact.
+    const auto page_size = static_cast<std::size_t>(ov::util::get_system_page_size());
+    auto raw = std::make_shared<ov::AlignedBuffer>(ov::util::align_size_up(size, page_size), page_size);
     return std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(
         raw->data_as<char>(),
-        raw->size(),
+        size,
         raw,
         ov::create_base_descriptor(source_id, 0, raw));
 }

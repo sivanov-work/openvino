@@ -99,8 +99,36 @@ public:
     /// @return Each allocated source buffer paired with the replacement constants backed by it.
     SharedSourcesWithConstants mutate_model_with_constant_sharing(PartitionedConstants&& partitioned_constants);
 
-private:
+    /// Finds an already existing shared source that holds the data of a constant at offset 0.
+    /// Returns nullptr to keep the constant as is.
+    using ExistingSourceFinder = std::function<std::shared_ptr<ov::AlignedBuffer>(const ov::op::v0::Constant&)>;
+
+    /// Replaces each constant for which @p find_source returns a source with a constant viewing that source:
+    /// unlike mutate_model_with_constant_sharing(), nothing is allocated and nothing is copied. Use it when the
+    /// shared memory has been created by someone else (e.g. a weights bank), so that another device can import the
+    /// very same memory.
+    /// A returned source must have a descriptor with a valid source ID, and it must hold the constant's data, at
+    /// offset 0: it serves one constant only, so every partition must hold one constant (default Options).
+    /// The source replaces the original: the original is released (unless other holders remain) and hinted to be
+    /// evicted, so that mmap-backed data stops occupying memory even while another holder keeps it mapped.
+    /// Takes ownership of @p partitioned_constants, as mutate_model_with_constant_sharing() does.
+    /// @param partitioned_constants Constants grouped by shared source, typically from collect_and_partition().
+    /// @param find_source Finds the existing source of a constant.
+    /// @return Each existing source paired with the replacement constants viewing it. Constants that were not
+    /// replaced are not listed.
+    SharedSourcesWithConstants rebind_constants_to_existing_sources(PartitionedConstants&& partitioned_constants,
+                                                                    const ExistingSourceFinder& find_source);
+
+    /// Whether a constant is eligible for sharing: at least one page, a trivially copyable element type, within the
+    /// per-source limit (if any) and usable without conversion by every configured device context.
     bool constant_can_be_shared(const ov::op::v0::Constant& constant) const;
+
+private:
+    // Replaces @p constant in its model with a constant viewing @p source at @p offset (no data copy). The view
+    // carries a descriptor with the source ID and the offset, which is the constant ID.
+    SharedConstant replace_with_shared_constant(const SharedConstant& constant,
+                                                const std::shared_ptr<ov::AlignedBuffer>& source,
+                                                size_t offset) const;
 
     std::tuple<std::vector<SharedConstant>, size_t> collect_weights_to_share(
         const std::shared_ptr<ov::Model>& model) const;

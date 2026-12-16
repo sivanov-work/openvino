@@ -5,6 +5,7 @@
 #pragma once
 
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "shared_weights_types.hpp"
@@ -14,6 +15,14 @@ class Any;
 class Model;
 namespace intel_npu {
 namespace transformations {
+
+/**
+ * @brief Parses the shared weight property into the list of shared device contexts.
+ *
+ * @param shared_weight_property A string listing the devices that share the weights, e.g. "NPU,GPU".
+ * @return The shared device contexts; empty if the property is empty.
+ */
+std::vector<std::string> parse_shared_device_contexts(const ov::Any& shared_weight_property);
 
 /**
  * @brief Assigns shareable model constants to shared weight sources when the property is configured.

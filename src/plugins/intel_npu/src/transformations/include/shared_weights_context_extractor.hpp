@@ -37,6 +37,15 @@ struct SharedWeightsContextExtractor {
     /// @return A context populated with the supplied sources and constants.
     static WeightSharingContextPtr extract_weight_sharing_context(
         const SharedSourcesWithConstants& collected_sources_with_constants);
+
+    /// Creates a context through which another device imports the supplied shared sources, e.g. the GPU plugin
+    /// given the context as ov::internal::model_sharing_context. The sources are registered in m_cache_sources,
+    /// which ov::weight_sharing::get_buffer() reads, rather than in m_runtime_sources.
+    /// The context holds the sources weakly: the constants viewing them keep them alive.
+    /// @param collected_sources_with_constants Shared source buffers paired with their constants.
+    /// @return A context populated with the supplied sources and constants.
+    static WeightSharingContextPtr extract_weight_sharing_context_for_import(
+        const SharedSourcesWithConstants& collected_sources_with_constants);
 };
 
 }  // namespace transformations

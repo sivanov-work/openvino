@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -16,12 +17,15 @@
 #include "openvino/core/any.hpp"
 #include "openvino/core/except.hpp"
 #include "openvino/core/model.hpp"
+#include "openvino/core/rt_info/weightless_caching_attributes.hpp"
 #include "openvino/core/weight_sharing_util.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/result.hpp"
+#include "openvino/runtime/aligned_buffer.hpp"
+#include "openvino/runtime/shared_buffer.hpp"
 #include "openvino/util/mmap_object.hpp"
 #include "shared_weights_assigner.hpp"
 #include "shared_weights_context_extractor.hpp"
@@ -331,6 +335,183 @@ TEST(SharedWeightsProducerTest, RejectsNonStringProperty) {
     auto model = make_test_model(static_cast<size_t>(ov::util::get_system_page_size()), original_by_name);
 
     EXPECT_THROW(ov::intel_npu::transformations::assign_shared_weight_to_model_if_possible(model, 123), ov::Exception);
+}
+
+// A shared source created by someone else (e.g. a weights bank) holding a copy of a constant's data at offset 0
+std::shared_ptr<ov::AlignedBuffer> make_existing_source(const ov::op::v0::Constant& constant,
+                                                        ov::weight_sharing::DataID source_id) {
+    const size_t page_size = static_cast<size_t>(ov::util::get_system_page_size());
+    auto raw = std::make_shared<ov::AlignedBuffer>(constant.get_byte_size(), page_size);
+    std::memcpy(raw->data(), constant.get_data_ptr(), constant.get_byte_size());
+    return std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(
+        raw->data_as<char>(),
+        raw->size(),
+        raw,
+        ov::create_base_descriptor(source_id, 0, raw));
+}
+
+TEST(SharedWeightsAssignerTest, RebindToExistingSourcesViewsTheSourcesWithoutCopy) {
+    const size_t page_size = static_cast<size_t>(ov::util::get_system_page_size());
+    std::unordered_map<std::string, std::shared_ptr<ov::op::v0::Constant>> original_by_name;
+    auto model = make_test_model(page_size, original_by_name);
+    ov::WeightlessCacheAttribute attr(page_size, 1234, ov::element::u8);
+    original_by_name.at("c1")->get_rt_info()[ov::WeightlessCacheAttribute::get_type_info_static()] = attr;
+    const auto source = make_existing_source(*original_by_name.at("c1"), 42);
+    const auto c2_data = original_by_name.at("c2")->get_data_ptr();
+
+    ov::intel_npu::transformations::SharedWeightsAssigner assigner(make_options());
+    auto collect_result = assigner.collect_and_partition(model);
+    ASSERT_EQ(collect_result.partitioned_constants.size(), 3u);
+    const auto rebound = assigner.rebind_constants_to_existing_sources(
+        std::move(collect_result.partitioned_constants),
+        [&](const ov::op::v0::Constant& constant) -> std::shared_ptr<ov::AlignedBuffer> {
+            return constant.get_friendly_name() == "c1" ? source : nullptr;
+        });
+
+    // REQUIREMENT: only the constants with an existing source are replaced, and listed
+    ASSERT_EQ(rebound.size(), 1u);
+    EXPECT_EQ(rebound[0].first, source);
+    ASSERT_EQ(rebound[0].second.size(), 1u);
+    const auto constants = collect_named_constants(model);
+    EXPECT_EQ(constants.at("c1"), rebound[0].second[0]);
+    EXPECT_EQ(constants.at("c2")->get_data_ptr(), c2_data);
+
+    // REQUIREMENT: the replacement views the existing source (no copy) and carries its IDs
+    const auto& c1 = *constants.at("c1");
+    EXPECT_EQ(c1.get_data_ptr(), source->data());
+    EXPECT_EQ(ov::weight_sharing::Extension::get_constant_source_id(c1), 42u);
+    EXPECT_EQ(ov::weight_sharing::Extension::get_constant_id(c1), 0u);
+    EXPECT_EQ(ov::weight_sharing::Extension::get_constant_source_buffer(c1), source);
+    EXPECT_TRUE(std::all_of(c1.get_data_ptr<uint8_t>(), c1.get_data_ptr<uint8_t>() + page_size, [](uint8_t v) {
+        return v == 1;
+    }));
+    // REQUIREMENT: the weightless-cache attribute survives the replacement
+    const auto& rt_info = c1.get_rt_info();
+    const auto attr_it = rt_info.find(ov::WeightlessCacheAttribute::get_type_info_static());
+    ASSERT_NE(attr_it, rt_info.end());
+    EXPECT_EQ(attr_it->second.as<ov::WeightlessCacheAttribute>().bin_offset, 1234u);
+}
+
+TEST(SharedWeightsAssignerTest, RebindToExistingSourcesGroupsConstantsOfOneSource) {
+    const size_t page_size = static_cast<size_t>(ov::util::get_system_page_size());
+    std::unordered_map<std::string, std::shared_ptr<ov::op::v0::Constant>> original_by_name;
+    auto model = make_test_model(page_size, original_by_name);
+    const auto source = make_existing_source(*original_by_name.at("c1"), 7);
+
+    ov::intel_npu::transformations::SharedWeightsAssigner assigner(make_options());
+    auto collect_result = assigner.collect_and_partition(model);
+    // Pretend c1 and c2 are clones of one constant: the same source serves both
+    const auto rebound = assigner.rebind_constants_to_existing_sources(
+        std::move(collect_result.partitioned_constants),
+        [&](const ov::op::v0::Constant& constant) -> std::shared_ptr<ov::AlignedBuffer> {
+            return constant.get_friendly_name() == "c3" ? nullptr : source;
+        });
+
+    ASSERT_EQ(rebound.size(), 1u);
+    EXPECT_EQ(rebound[0].second.size(), 2u);
+}
+
+TEST(SharedWeightsAssignerTest, RebindToExistingSourcesRejectsInvalidInput) {
+    const size_t page_size = static_cast<size_t>(ov::util::get_system_page_size());
+    std::unordered_map<std::string, std::shared_ptr<ov::op::v0::Constant>> original_by_name;
+
+    // REQUIREMENT: an existing source serves one constant, packed partitions are rejected
+    {
+        auto model = make_test_model(page_size, original_by_name);
+        ov::intel_npu::transformations::SharedWeightsAssigner assigner(
+            make_options(std::numeric_limits<size_t>::max()));
+        auto collect_result = assigner.collect_and_partition(model);
+        EXPECT_THROW(assigner.rebind_constants_to_existing_sources(
+                         std::move(collect_result.partitioned_constants),
+                         [](const ov::op::v0::Constant&) -> std::shared_ptr<ov::AlignedBuffer> {
+                             return nullptr;
+                         }),
+                     ov::Exception);
+    }
+    // REQUIREMENT: a source without a descriptor cannot be imported, nor a source smaller than the constant
+    {
+        auto model = make_test_model(page_size, original_by_name);
+        ov::intel_npu::transformations::SharedWeightsAssigner assigner(make_options());
+        auto collect_result = assigner.collect_and_partition(model);
+        EXPECT_THROW(assigner.rebind_constants_to_existing_sources(
+                         std::move(collect_result.partitioned_constants),
+                         [&](const ov::op::v0::Constant&) -> std::shared_ptr<ov::AlignedBuffer> {
+                             return std::make_shared<ov::AlignedBuffer>(page_size, page_size);
+                         }),
+                     ov::Exception);
+    }
+    {
+        auto model = make_test_model(page_size, original_by_name);
+        ov::intel_npu::transformations::SharedWeightsAssigner assigner(make_options());
+        auto collect_result = assigner.collect_and_partition(model);
+        auto raw = std::make_shared<ov::AlignedBuffer>(page_size / 2, page_size);
+        auto small = std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(
+            raw->data_as<char>(),
+            raw->size(),
+            raw,
+            ov::create_base_descriptor(9, 0, raw));
+        EXPECT_THROW(assigner.rebind_constants_to_existing_sources(
+                         std::move(collect_result.partitioned_constants),
+                         [&](const ov::op::v0::Constant&) -> std::shared_ptr<ov::AlignedBuffer> {
+                             return small;
+                         }),
+                     ov::Exception);
+    }
+}
+
+TEST(SharedWeightsAssignerTest, ConstantCanBeSharedFollowsDeviceContexts) {
+    const size_t page_size = static_cast<size_t>(ov::util::get_system_page_size());
+    const auto i64_constant = ov::op::v0::Constant::create(ov::element::i64,
+                                                           ov::Shape{page_size / sizeof(int64_t)},
+                                                           std::vector<int64_t>(page_size / sizeof(int64_t), 1));
+    const auto small_constant = ov::op::v0::Constant::create(ov::element::u8, ov::Shape{1}, std::vector<uint8_t>{1});
+
+    auto npu_only = make_options();
+    npu_only.shared_device_contexts = {"NPU"};
+    auto npu_gpu = make_options();
+    npu_gpu.shared_device_contexts =
+        ov::intel_npu::transformations::parse_shared_device_contexts(std::string("NPU, GPU.1"));
+
+    EXPECT_TRUE(ov::intel_npu::transformations::SharedWeightsAssigner(npu_only).constant_can_be_shared(*i64_constant));
+    // REQUIREMENT: the GPU converts i64, its copy would not be the shared one
+    EXPECT_FALSE(ov::intel_npu::transformations::SharedWeightsAssigner(npu_gpu).constant_can_be_shared(*i64_constant));
+    EXPECT_FALSE(
+        ov::intel_npu::transformations::SharedWeightsAssigner(npu_only).constant_can_be_shared(*small_constant));
+}
+
+TEST(SharedWeightsContextExtractorTest, ImportContextRegistersCacheSources) {
+    const size_t page_size = static_cast<size_t>(ov::util::get_system_page_size());
+    std::unordered_map<std::string, std::shared_ptr<ov::op::v0::Constant>> original_by_name;
+    auto model = make_test_model(page_size, original_by_name);
+
+    ov::intel_npu::transformations::SharedWeightsAssigner assigner(make_options());
+    auto collect_result = assigner.collect_and_partition(model);
+    const auto shared = assigner.mutate_model_with_constant_sharing(std::move(collect_result.partitioned_constants));
+    const auto context =
+        ov::intel_npu::transformations::SharedWeightsContextExtractor::extract_weight_sharing_context_for_import(
+            shared);
+
+    // REQUIREMENT: an importing device resolves every constant through ov::weight_sharing::get_buffer(),
+    // which reads m_cache_sources
+    EXPECT_TRUE(context->m_runtime_sources.empty());
+    ASSERT_EQ(context->m_cache_sources.size(), shared.size());
+    for (const auto& [source, constants] : shared) {
+        for (const auto& constant : constants) {
+            const auto buffer =
+                ov::weight_sharing::get_buffer(*context,
+                                               ov::weight_sharing::Extension::get_constant_source_id(*constant),
+                                               ov::weight_sharing::Extension::get_constant_id(*constant));
+            ASSERT_NE(buffer, nullptr);
+            EXPECT_EQ(buffer->data(), constant->get_data_ptr());
+        }
+    }
+}
+
+TEST(SharedWeightsProducerTest, ParsesSharedDeviceContexts) {
+    using ov::intel_npu::transformations::parse_shared_device_contexts;
+    EXPECT_TRUE(parse_shared_device_contexts(ov::Any{}).empty());
+    EXPECT_EQ(parse_shared_device_contexts(std::string("NPU,GPU")), (std::vector<std::string>{"NPU", "GPU"}));
+    EXPECT_THROW(parse_shared_device_contexts(123), ov::Exception);
 }
 
 }  // namespace

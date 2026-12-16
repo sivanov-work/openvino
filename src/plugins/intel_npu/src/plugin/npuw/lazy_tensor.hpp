@@ -70,6 +70,10 @@ public:
     std::vector<Transform> get_transformations() const;
     void detach();
 
+    // Data pointer of the original constant if this is a pure `Const` (no transformation), nullptr otherwise.
+    // Stays valid as an identity after detach(); it must not be dereferenced then.
+    const void* const_data_ptr() const;
+
     struct Meta {
         ov::Shape shape;
         ov::element::Type type;
@@ -104,6 +108,9 @@ public:
     void read_weight(const ov::npuw::s11n::WeightsContext& ctx);
     void detach();
     void serialize(ov::npuw::orc::Stream& stream);
+    const void* data_ptr() const {
+        return m_cached_ptr;
+    }
 
 private:
     // Checks the deserialized weight description (type/shape/offset/byte_size) against the

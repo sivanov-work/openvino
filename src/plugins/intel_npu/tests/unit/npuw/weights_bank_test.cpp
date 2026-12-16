@@ -6,6 +6,9 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <cctype>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -16,9 +19,14 @@
 
 #include "fake_npu_remote_context.hpp"
 #include "lazy_tensor.hpp"
+#include "openvino/core/model.hpp"
 #include "openvino/core/weight_sharing_util.hpp"
 #include "openvino/op/constant.hpp"
+#include "openvino/op/result.hpp"
 #include "openvino/runtime/aligned_buffer.hpp"
+#include "openvino/runtime/intel_npu/remote_properties.hpp"
+#include "openvino/runtime/shared_buffer.hpp"
+#include "openvino/util/mmap_object.hpp"
 #include "serialization.hpp"
 #include "unit_test_utils/mocks/openvino/runtime/mock_icore.hpp"
 #include "weight_sharing_context_adapter.hpp"
@@ -309,6 +317,214 @@ TEST_P(WeightsBankTest, WeightSharingAndLegacyFormatsMatchAndRoundtrip) {
     expect_banks_equal(restored_original_from_ov_ws, restored_weight_sharing_from_orig);
     expect_banks_equal(original, restored_weight_sharing_from_orig);
     expect_banks_equal(weight_sharing, restored_original_from_ov_ws);
+}
+
+namespace {
+std::shared_ptr<ov::op::v0::Constant> make_f32_constant(std::size_t count, float first) {
+    std::vector<float> values(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        values[i] = first + static_cast<float>(i);
+    }
+    return std::make_shared<ov::op::v0::Constant>(ov::element::f32, ov::Shape{count}, values);
+}
+
+// Elements in two pages, so the constant passes the page-size threshold for sharing
+std::size_t two_pages_of_f32() {
+    return 2 * static_cast<std::size_t>(ov::util::get_system_page_size()) / sizeof(float);
+}
+
+std::shared_ptr<ov::Model> make_model_with(const std::vector<std::shared_ptr<ov::op::v0::Constant>>& constants) {
+    ov::ResultVector results;
+    for (const auto& constant : constants) {
+        results.push_back(std::make_shared<ov::op::v0::Result>(constant));
+    }
+    return std::make_shared<ov::Model>(results, ov::ParameterVector{}, "shared-weights");
+}
+
+std::shared_ptr<ov::op::v0::Constant> constant_of_result(const std::shared_ptr<ov::Model>& model, std::size_t idx) {
+    return ov::as_type_ptr<ov::op::v0::Constant>(model->get_results()[idx]->get_input_node_shared_ptr(0));
+}
+}  // namespace
+
+TEST_P(WeightsBankTest, ShareUnmodifiedWeightsRebindsOnlyEvaluatedPureConstants) {
+    using ov::npuw::weights::LazyTensor;
+
+    const auto& device = GetParam();
+    auto shared_context = std::make_shared<ov::weight_sharing::Context>();
+    TestBank bank_instance(m_core, device, "share-bank", shared_context);
+
+    const auto count = two_pages_of_f32();
+    auto unmodified = make_f32_constant(count, 1.0f);
+    auto transformed = make_f32_constant(count, 100.0f);
+    auto small = make_f32_constant(4, 7.0f);
+    auto model = make_model_with({unmodified, transformed, small});
+    const auto expected_values =
+        std::vector<float>(unmodified->get_data_ptr<float>(), unmodified->get_data_ptr<float>() + count);
+
+    const auto unmodified_uid = bank_instance.registerLT(LazyTensor(unmodified), device);
+    bank_instance.registerLT(LazyTensor(transformed).convert(ov::element::f16), device);
+    bank_instance.registerLT(LazyTensor(small), device);
+
+    // REQUIREMENT: nothing is rebound before the bank has evaluated its weights
+    {
+        auto clone = model->clone();
+        const auto rebind = bank_instance.share_unmodified_weights(clone);
+        EXPECT_EQ(rebind.rebound_constants, 0u);
+        EXPECT_EQ(constant_of_result(clone, 0)->get_data_ptr(), unmodified->get_data_ptr());
+    }
+
+    bank_instance.evaluate_and_allocate();
+
+    // A clone shares the constant buffers: the bank recognizes its constants in it
+    auto clone = model->clone();
+    const auto rebind = bank_instance.share_unmodified_weights(clone);
+
+    // REQUIREMENT: only the evaluated pure constant of at least one page is rebound
+    EXPECT_EQ(rebind.rebound_constants, 1u);
+    EXPECT_EQ(rebind.rebound_bytes, unmodified->get_byte_size());
+    EXPECT_EQ(constant_of_result(clone, 1)->get_data_ptr(), transformed->get_data_ptr());
+    EXPECT_EQ(constant_of_result(clone, 2)->get_data_ptr(), small->get_data_ptr());
+
+    // REQUIREMENT: the rebound constant views the bank's own memory (no copy) and keeps its values
+    const auto rebound = constant_of_result(clone, 0);
+    ASSERT_NE(rebound, unmodified);
+    EXPECT_EQ(rebound->get_data_ptr(), tensor_data_ptr(bank_instance.get(unmodified_uid, device)));
+    EXPECT_EQ(std::vector<float>(rebound->get_data_ptr<float>(), rebound->get_data_ptr<float>() + count),
+              expected_values);
+    EXPECT_EQ(rebound->get_friendly_name(), unmodified->get_friendly_name());
+
+    // REQUIREMENT: the consumer finds the memory the way the GPU does it (constant.cpp)
+    const auto source_id = ov::weight_sharing::Extension::get_constant_source_id(*rebound);
+    const auto constant_id = ov::weight_sharing::Extension::get_constant_id(*rebound);
+    const auto context_ids = bank_instance.get_ids_mapper().get_ov_context_ids(unmodified_uid);
+    ASSERT_TRUE(context_ids.has_value());
+    EXPECT_EQ(source_id, context_ids->first);
+    EXPECT_EQ(constant_id, 0u);
+    ASSERT_NE(ov::weight_sharing::Extension::get_constant_source_buffer(*rebound), nullptr);
+    const auto buffer = ov::weight_sharing::get_buffer(*rebind.context, source_id, constant_id);
+    ASSERT_NE(buffer, nullptr);
+    EXPECT_EQ(buffer->data(), rebound->get_data_ptr());
+    EXPECT_EQ(buffer->size(), unmodified->get_byte_size());
+
+    // REQUIREMENT: the original model is not touched
+    EXPECT_EQ(constant_of_result(model, 0), unmodified);
+}
+
+TEST_P(WeightsBankTest, ShareUnmodifiedWeightsSkipsWriteCombinedDeviceWeights) {
+    using ov::npuw::weights::LazyTensor;
+
+    const auto& device = GetParam();
+    if (const char* wc = std::getenv("OPENVINO_NPUW_WC_WEIGHTS")) {
+        // Same parsing as the bank: anything else than empty, 1, true or yes disables write-combined weights
+        std::string value(wc);
+        std::transform(value.begin(), value.end(), value.begin(), [](unsigned char ch) {
+            return static_cast<char>(std::tolower(ch));
+        });
+        if (!(value.empty() || value == "1" || value == "true" || value == "yes")) {
+            GTEST_SKIP() << "Write-combined weights are disabled by OPENVINO_NPUW_WC_WEIGHTS";
+        }
+    }
+    // A tensor type in the parameters makes the bank request a dedicated remote context
+    ON_CALL(*m_core, create_context(testing::_, testing::_))
+        .WillByDefault(testing::Return(ov::SoPtr<ov::IRemoteContext>{m_remote_context, nullptr}));
+    auto shared_context = std::make_shared<ov::weight_sharing::Context>();
+    TestBank bank_instance(m_core, device, "share-wc-bank", shared_context);
+
+    auto constant = make_f32_constant(two_pages_of_f32(), 1.0f);
+    auto model = make_model_with({constant});
+    bank_instance.registerLT(LazyTensor(constant),
+                             device,
+                             {ov::intel_npu::tensor_type(ov::intel_npu::TensorType::INPUT)});
+    bank_instance.evaluate_and_allocate();
+
+    const auto rebind = bank_instance.share_unmodified_weights(model);
+    // REQUIREMENT: write-combined device memory (requested by default) is never handed to another device.
+    // The CPU bank ignores the tensor type.
+    EXPECT_EQ(rebind.rebound_constants, device == "CPU" ? 1u : 0u);
+}
+
+TEST_P(WeightsBankTest, ShareUnmodifiedWeightsFollowsSharedDeviceContexts) {
+    using ov::npuw::weights::LazyTensor;
+
+    const auto& device = GetParam();
+    auto shared_context = std::make_shared<ov::weight_sharing::Context>();
+    TestBank bank_instance(m_core, device, "share-device-contexts-bank", shared_context);
+
+    const auto count = 2 * static_cast<std::size_t>(ov::util::get_system_page_size()) / sizeof(int64_t);
+    auto i64_constant =
+        std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{count}, std::vector<int64_t>(count, 3));
+    auto f32_constant = make_f32_constant(two_pages_of_f32(), 1.0f);
+    auto model = make_model_with({i64_constant, f32_constant});
+    bank_instance.registerLT(LazyTensor(i64_constant), device);
+    bank_instance.registerLT(LazyTensor(f32_constant), device);
+    bank_instance.evaluate_and_allocate();
+
+    // REQUIREMENT: the GPU converts i64 constants, so sharing them with the GPU would save nothing
+    {
+        auto clone = model->clone();
+        const auto rebind = bank_instance.share_unmodified_weights(clone, {"NPU", "GPU"});
+        EXPECT_EQ(rebind.eligible_constants, 1u);
+        EXPECT_EQ(rebind.rebound_constants, 1u);
+        EXPECT_EQ(constant_of_result(clone, 0)->get_data_ptr(), i64_constant->get_data_ptr());
+    }
+    {
+        auto clone = model->clone();
+        const auto rebind = bank_instance.share_unmodified_weights(clone, {"NPU"});
+        EXPECT_EQ(rebind.eligible_constants, 2u);
+        EXPECT_EQ(rebind.rebound_constants, 2u);
+    }
+}
+
+TEST_P(WeightsBankTest, ShareUnmodifiedWeightsReplacesTheOriginalWeights) {
+    using ov::npuw::weights::LazyTensor;
+
+    const auto& device = GetParam();
+    auto shared_context = std::make_shared<ov::weight_sharing::Context>();
+    TestBank bank_instance(m_core, device, "share-replace-bank", shared_context);
+
+    // The original weight's memory, observed through a weak reference
+    const auto count = two_pages_of_f32();
+    auto original_memory = std::make_shared<std::vector<float>>(count, 2.0f);
+    const std::weak_ptr<std::vector<float>> original_alive = original_memory;
+    auto original_buffer = std::make_shared<ov::SharedBuffer<std::shared_ptr<std::vector<float>>>>(
+        reinterpret_cast<char*>(original_memory->data()),
+        count * sizeof(float),
+        original_memory);
+    original_memory.reset();
+    auto model =
+        make_model_with({std::make_shared<ov::op::v0::Constant>(ov::element::f32, ov::Shape{count}, original_buffer)});
+    original_buffer.reset();
+
+    bank_instance.registerLT(LazyTensor(constant_of_result(model, 0)), device);
+    bank_instance.evaluate_and_allocate();
+    auto shared_model = model->clone();
+    const auto rebind = bank_instance.share_unmodified_weights(shared_model);
+    ASSERT_EQ(rebind.rebound_constants, 1u);
+
+    // REQUIREMENT: once the other holders (here the original model) are gone, the shared copy is the only
+    // instance: neither the rebound model nor the bank keeps the original weight
+    model.reset();
+    EXPECT_TRUE(original_alive.expired());
+    const auto rebound = constant_of_result(shared_model, 0);
+    EXPECT_EQ(std::vector<float>(rebound->get_data_ptr<float>(), rebound->get_data_ptr<float>() + count),
+              std::vector<float>(count, 2.0f));
+}
+
+TEST_P(WeightsBankTest, ShareUnmodifiedWeightsNeedsWeightSharingContext) {
+    using ov::npuw::weights::Bank;
+    using ov::npuw::weights::LazyTensor;
+
+    const auto& device = GetParam();
+    Bank bank(m_core, device, "share-bank-without-context");
+    auto constant = make_f32_constant(two_pages_of_f32(), 1.0f);
+    auto model = make_model_with({constant});
+    bank.registerLT(LazyTensor(constant), device);
+    bank.evaluate_and_allocate();
+
+    const auto rebind = bank.share_unmodified_weights(model);
+    EXPECT_EQ(rebind.rebound_constants, 0u);
+    ASSERT_NE(rebind.context, nullptr);
+    EXPECT_TRUE(rebind.context->m_weight_registry.empty());
 }
 
 INSTANTIATE_TEST_SUITE_P(Devices,

@@ -35,9 +35,12 @@
 #include "model_builder.hpp"
 #include "moe/moe_subgraph.hpp"
 #include "npuw_transformations/optimize_value_tensors.hpp"
+#include "openvino/core/weight_sharing_util.hpp"
 #include "openvino/op/scaled_dot_product_attention.hpp"
 #include "openvino/pass/stateful_to_stateless.hpp"
+#include "openvino/runtime/internal_properties.hpp"
 #include "openvino/runtime/make_tensor.hpp"
+#include "openvino/util/mmap_object.hpp"
 #include "partitioning/patterns/sdpa.hpp"
 #include "pyramid_attention.hpp"
 #include "unfold_sync_infer_request.hpp"
@@ -820,6 +823,100 @@ TEST_F(SubgraphBehaviorInferTest, RuntimeBehaviorForcesJustInferRequestWhenUnfol
 // build_dynamic_llm_model() produces a stateful→stateless-converted LLM whose KV-cache
 // parameters retain dynamic dimensions — the exact shape that function::Attention::from()
 // requires to succeed in DYNAMIC mode.
+
+// SHARED_WEIGHTS: the unmodified weights are evaluated, and the models rebound to them, before any submodel is
+// compiled: a device compiling a submodel (e.g. GPU, given the weight sharing context) consumes its constants then.
+TEST_F(SubgraphBehaviorInferTest, SharedWeightsAreReboundBeforeAnySubmodelIsCompiled) {
+    auto model = build_static_llm_model();
+    auto plugin = std::make_shared<TestPlugin>();
+    auto core = make_core(plugin);
+    auto context = std::make_shared<ov::weight_sharing::Context>();
+    std::vector<std::size_t> sources_at_compilation;
+    ON_CALL(*core,
+            compile_model(testing::Matcher<const std::shared_ptr<const ov::Model>&>(testing::_),
+                          testing::Matcher<const std::string&>(testing::StrEq("CPU")),
+                          testing::Matcher<const ov::AnyMap&>(testing::_)))
+        .WillByDefault([plugin, context, &sources_at_compilation](const std::shared_ptr<const ov::Model>& submodel,
+                                                                  const std::string&,
+                                                                  const ov::AnyMap&) {
+            sources_at_compilation.push_back(context->m_runtime_sources.size());
+            return ov::SoPtr<ov::ICompiledModel>{
+                std::make_shared<FakeSubCompiledModel>(std::const_pointer_cast<ov::Model>(submodel), plugin)};
+        });
+    plugin->set_core(core);
+
+    auto props = base_props();
+    props["NPUW_FALLBACK_EXEC"] = "NO";
+    props["SHARED_WEIGHTS"] = "NPU,GPU";
+    props[ov::internal::model_sharing_context.name()] = context;
+    auto compiled = std::make_shared<ov::npuw::CompiledModel>(model, plugin, props);
+
+    // REQUIREMENT: the bank holds the unmodified weights before the first compilation
+    ASSERT_FALSE(sources_at_compilation.empty());
+    EXPECT_GT(sources_at_compilation.front(), 0u);
+
+    auto shared = compiled->take_shared_weights_model();
+    ASSERT_TRUE(shared.has_value());
+    ASSERT_NE(shared->model, nullptr);
+    ASSERT_NE(shared->context, nullptr);
+    EXPECT_NE(shared->model, model) << "The model to share is the original one, not the one NPUW transformed";
+    // REQUIREMENT: handed over once
+    EXPECT_FALSE(compiled->take_shared_weights_model().has_value());
+
+    std::set<const void*> rebound_data;
+    for (const auto& op : shared->model->get_ordered_ops()) {
+        const auto constant = ov::as_type_ptr<ov::op::v0::Constant>(op);
+        if (!constant) {
+            continue;
+        }
+        const auto source_id = ov::weight_sharing::Extension::get_constant_source_id(*constant);
+        if (source_id == ov::weight_sharing::invalid_source_id) {
+            continue;
+        }
+        // REQUIREMENT: a rebound constant resolves through the context, as on the GPU
+        const auto buffer = ov::weight_sharing::get_buffer(*shared->context,
+                                                           source_id,
+                                                           ov::weight_sharing::Extension::get_constant_id(*constant));
+        ASSERT_NE(buffer, nullptr);
+        EXPECT_EQ(buffer->data(), constant->get_data_ptr());
+        rebound_data.insert(constant->get_data_ptr());
+    }
+    ASSERT_FALSE(rebound_data.empty());
+
+    // REQUIREMENT: one instance: the functions read the very memory the shared model is rebound to
+    if (compiled->m_eval_future.valid()) {
+        compiled->m_eval_future.wait();
+    }
+    std::size_t early_closures = 0;
+    for (auto& desc : compiled->m_compiled_submodels) {
+        for (std::size_t tidx = 0; tidx < desc.closure_registered_early.size(); ++tidx) {
+            if (!desc.closure_registered_early[tidx]) {
+                continue;
+            }
+            ++early_closures;
+            const auto& tensor = desc.closure.get().closure[tidx];
+            if (tensor.get_byte_size() >= static_cast<std::size_t>(ov::util::get_system_page_size())) {
+                EXPECT_TRUE(rebound_data.count(tensor.data()) > 0) << "Closure " << tidx << " is not shared";
+            }
+        }
+    }
+    EXPECT_GT(early_closures, 0u);
+}
+
+TEST_F(SubgraphBehaviorInferTest, NoSharedWeightsKeepsTheWeightsBankFinalizationAfterCompilation) {
+    auto model = build_static_llm_model();
+    auto plugin = std::make_shared<TestPlugin>();
+    auto core = make_core(plugin);
+    plugin->set_core(core);
+
+    auto props = base_props();
+    props[ov::internal::model_sharing_context.name()] = std::make_shared<ov::weight_sharing::Context>();
+    auto compiled = std::make_shared<ov::npuw::CompiledModel>(model, plugin, props);
+    EXPECT_FALSE(compiled->take_shared_weights_model().has_value());
+    for (const auto& desc : compiled->m_compiled_submodels) {
+        EXPECT_TRUE(desc.closure_registered_early.empty());
+    }
+}
 
 TEST_F(SubgraphBehaviorInferTest, DynAttnBehaviorAttachedWhenDynamicAttentionRequested) {
     auto model = ov::test::npuw::build_dynamic_attention_llm_model();

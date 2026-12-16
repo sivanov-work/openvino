@@ -7,9 +7,13 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <string>
 #include <unordered_map>
+#include <unordered_set>
+#include <vector>
 
 #include "lazy_tensor.hpp"
+#include "openvino/core/model.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/runtime/iplugin.hpp"
 #include "openvino/runtime/iremote_context.hpp"
@@ -59,9 +63,40 @@ public:
     // Evaluate and allocate all LazyTensors in the bank
     void evaluate_and_allocate();
 
+    // Evaluate and allocate only the unmodified weights: the pure `Const` LazyTensors not evaluated yet.
+    // Run before the compilation of the models reading them, so that share_unmodified_weights() can rebind those
+    // models to the bank's memory before a device consumes their constants. The rest is left to
+    // evaluate_and_allocate().
+    // The LazyTensors are not detached: the same constant may also be the input of a transformation evaluated
+    // later (LazyTensor copies share their state). Their owner must detach them once all is evaluated.
+    void evaluate_and_allocate_unmodified();
+
     bool is_remote(int64_t uid) const;
 
     std::string get_name() const;
+
+    // Result of share_unmodified_weights()
+    struct SharedWeightsRebind {
+        // Context to pass to the consumer (e.g. GPU) through ov::internal::model_sharing_context.
+        // Holds the sources weakly in m_cache_sources, the rebound constants hold them strongly.
+        std::shared_ptr<ov::weight_sharing::Context> context;
+        std::size_t eligible_constants = 0;  // constants of the model eligible for sharing
+        std::size_t rebound_constants = 0;   // eligible constants rebound to the bank's sources
+        std::size_t rebound_bytes = 0;
+    };
+
+    // Rebinds every Constant of `model` that the bank keeps unmodified (a pure `Const` LazyTensor that is already
+    // evaluated) to the bank's own page-aligned shared source, so that another device can import the very same
+    // memory instead of allocating its own copy. Eligibility and the graph replacement are those of
+    // ov::intel_npu::transformations::SharedWeightsAssigner: `shared_device_contexts` (e.g. {"NPU", "GPU"}) excludes
+    // the element types a listed device would convert anyway. Weights the bank transforms, weights not yet
+    // evaluated and write-combined device weights are left untouched. The model is mutated in place: pass a clone
+    // (clones share the constant buffers, so matching by data pointer still works) if the original must stay intact.
+    // `only_uids` restricts the rebind to the weights the caller registered: a bank shared with models compiled
+    // earlier may hold weights whose constants are freed, and whose data pointers may have been reused since.
+    SharedWeightsRebind share_unmodified_weights(const std::shared_ptr<ov::Model>& model,
+                                                 const std::vector<std::string>& shared_device_contexts = {},
+                                                 const std::optional<std::unordered_set<int64_t>>& only_uids = {});
 
     struct Statistics {
         std::string to_string() const;
@@ -86,10 +121,11 @@ private:
     };
     std::unordered_map<std::string, DeviceBank> m_device_banks;
 
-    void evaluate_cpu(DeviceBank& device_bank, const std::vector<LazyTensor>& to_process);
+    void evaluate_cpu(DeviceBank& device_bank, const std::vector<LazyTensor>& to_process, bool detach);
     void evaluate_and_allocate_on_device(DeviceBank& device_bank,
                                          const std::vector<LazyTensor>& to_process,
-                                         const std::string& device);
+                                         const std::string& device,
+                                         bool detach);
 
     void serialize(ov::npuw::orc::Stream& stream);
     void deserialize(ov::npuw::orc::Stream& stream);

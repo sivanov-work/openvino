@@ -36,6 +36,7 @@
 #include "pipelines/vision_merger/vision_merger_compiled_model.hpp"
 #include "plugin.hpp"
 #include "serialization.hpp"
+#include "shared_weights_producer.hpp"
 #include "unfold_sync_infer_request.hpp"
 #include "util.hpp"
 #include "v1/elements/accuracy_checked.hpp"
@@ -497,6 +498,15 @@ ov::npuw::CompiledModel::CompiledModel(const std::shared_ptr<ov::Model>& model,
       m_loaded_from_cache(false) {
     init_profiling();
 
+    // SHARED_WEIGHTS="<devices>": the unmodified weights are shared with these devices, see
+    // take_shared_weights_model(). Cloned before any NPUW transformation: the clone shares the constant buffers,
+    // which the weights bank recognizes once it has the closures registered.
+    if (const auto shared_weights = properties.find("SHARED_WEIGHTS"); shared_weights != properties.end()) {
+        m_shared_device_contexts = ov::intel_npu::transformations::parse_shared_device_contexts(shared_weights->second);
+        m_model_to_share = model->clone();
+        LOG_INFO("SHARED_WEIGHTS: " << shared_weights->second.as<std::string>());
+    }
+
     // Note: we need to identify original bf16 constants for potential weightless deserialization later
     // And only then do bf16 to f16 transformation
     m_bf16_consts = ov::npuw::s11n::get_bf16_consts(model);
@@ -524,6 +534,9 @@ ov::npuw::CompiledModel::CompiledModel(const std::shared_ptr<ov::Model>& model,
 
     std::map<std::string, ov::Any> npuw_props;
     split_properties(properties, m_non_npuw_props, npuw_props);
+    // Consumed here, not a device property
+    m_non_npuw_props.erase("SHARED_WEIGHTS");
+    npuw_props.erase("SHARED_WEIGHTS");
 
     m_cfg.parseEnvVars();
     m_cfg.update(any_copy(npuw_props));
@@ -867,6 +880,18 @@ ov::npuw::CompiledModel::CompiledModel(const std::shared_ptr<ov::Model>& model,
         }
     }
 
+    for (const auto id : idx_subgraph_to_compile) {
+        m_compiled_submodels[id].devices_to_avoid = device_list_to_set(orderedSubgraphs[id]._avoid_list);
+    }
+
+    // With shared weights, the unmodified weights are evaluated, and the submodels rebound to them, before any
+    // compilation: a device (e.g. GPU) consumes the constants of the submodel it compiles, with the context it
+    // got, so it is too late to rebind them afterwards.
+    if (m_shared_device_contexts) {
+        evaluate_unmodified_weights(forced_sub_devices);
+        share_unmodified_weights();
+    }
+
     // Compile submodels. Some of them can be functions: track which model will be
     // used as function(s): function name -> index of the compiled subgraph
     auto compile = [&](size_t i) {
@@ -876,35 +901,7 @@ ov::npuw::CompiledModel::CompiledModel(const std::shared_ptr<ov::Model>& model,
         NPUW_ASSERT(!subgraph._optimized_out);
 
         const std::size_t real_id = m_compiled_submodels[id].replaced_by.value_or(id);
-        m_compiled_submodels[real_id].devices_to_avoid = device_list_to_set(orderedSubgraphs[real_id]._avoid_list);
-
-        // Build the filtered device list before passing to compile_for_success.
-        // A forced device (if valid) produces a single-element list; otherwise the full
-        // m_dev_list is used with avoided devices removed.
-        std::vector<std::string> devices;
-        if (forced_sub_devices.count(id)) {
-            const std::string& forced_device = forced_sub_devices[id];
-            auto forced_dev_it = std::find(m_dev_list.begin(), m_dev_list.end(), forced_device);
-            if (forced_dev_it == m_dev_list.end()) {
-                LOG_WARN("Target device for Subgraph[" << id << "] was set to " << forced_device
-                                                       << ", but was not found in the device list: " << "["
-                                                       << dev_list_str << "] -- ignoring");
-            } else {
-                LOG_INFO("Force Subgraph[" << id << "] target device to " << *forced_dev_it);
-                devices.push_back(*forced_dev_it);
-            }
-        }
-        if (devices.empty()) {
-            const auto& avoid = m_compiled_submodels[real_id].devices_to_avoid;
-            for (const auto& device_name : m_dev_list) {
-                if (avoid.count(device_name) > 0) {
-                    LOG_BLOCK();
-                    LOG_INFO(device_name << " was found in the 'Avoid' list for this subgraph, skipping...");
-                } else {
-                    devices.push_back(device_name);
-                }
-            }
-        }
+        const std::vector<std::string> devices = compilation_devices(id, forced_sub_devices);
 
         LOG_INFO("Compiling Subgraph[" << id << "]: " << m_compiled_submodels[real_id].model->get_friendly_name()
                                        << "...");
@@ -2049,6 +2046,124 @@ void ov::npuw::CompiledModel::set_weights_bank(std::shared_ptr<ov::npuw::weights
     m_weights_bank = std::move(bank);
 }
 
+namespace {
+template <typename Desc>
+bool is_registered_early(const Desc& desc, std::size_t tidx) {
+    return tidx < desc.closure_registered_early.size() && desc.closure_registered_early[tidx];
+}
+}  // namespace
+
+std::vector<std::string> ov::npuw::CompiledModel::compilation_devices(
+    std::size_t id,
+    const std::map<std::size_t, std::string>& forced_sub_devices) const {
+    // A forced device (if valid) produces a single-element list; otherwise the full
+    // m_dev_list is used with avoided devices removed.
+    std::vector<std::string> devices;
+    if (const auto forced = forced_sub_devices.find(id); forced != forced_sub_devices.end()) {
+        const std::string& forced_device = forced->second;
+        auto forced_dev_it = std::find(m_dev_list.begin(), m_dev_list.end(), forced_device);
+        if (forced_dev_it == m_dev_list.end()) {
+            LOG_WARN("Target device for Subgraph[" << id << "] was set to " << forced_device
+                                                   << ", but was not found in the device list: " << "["
+                                                   << m_cfg.get<::intel_npu::NPUW_DEVICES>() << "] -- ignoring");
+        } else {
+            LOG_INFO("Force Subgraph[" << id << "] target device to " << *forced_dev_it);
+            devices.push_back(*forced_dev_it);
+        }
+    }
+    if (devices.empty()) {
+        const auto& avoid = m_compiled_submodels[m_compiled_submodels[id].replaced_by.value_or(id)].devices_to_avoid;
+        for (const auto& device_name : m_dev_list) {
+            if (avoid.count(device_name) > 0) {
+                LOG_BLOCK();
+                LOG_INFO(device_name << " was found in the 'Avoid' list for this subgraph, skipping...");
+            } else {
+                devices.push_back(device_name);
+            }
+        }
+    }
+    return devices;
+}
+
+void ov::npuw::CompiledModel::evaluate_unmodified_weights(
+    const std::map<std::size_t, std::string>& forced_sub_devices) {
+    LOG_INFO("SHARED_WEIGHTS: evaluating the unmodified weights before the compilation...");
+    LOG_BLOCK();
+    // The device a function is compiled for is known only once compiled: the first device to try is assumed.
+    // The closures' memory follows it (NPU host memory or CPU memory, both importable by another device). Should
+    // the compilation fall back to another device, the function reads them from there.
+    std::map<std::size_t, std::string> early_devices;  // by function body
+    for (std::size_t idx = 0; idx < m_compiled_submodels.size(); ++idx) {
+        auto& desc = m_compiled_submodels[idx];
+        if (!desc.replaced_by) {
+            continue;  // optimized out or not a function call: no closure
+        }
+        const auto real_idx = desc.replaced_by.value();
+        auto early_device = early_devices.find(real_idx);
+        if (early_device == early_devices.end()) {
+            const auto devices = compilation_devices(real_idx, forced_sub_devices);
+            if (devices.empty()) {
+                continue;  // its compilation fails anyway
+            }
+            early_device = early_devices.emplace(real_idx, devices.front()).first;
+        }
+
+        auto& closure = desc.closure.unsafe_get();
+        desc.closure_registered_early.assign(desc.lazy_closure.size(), false);
+        desc.early_bank_device = early_device->second;
+        for (std::size_t tidx = 0; tidx < desc.lazy_closure.size() && tidx < closure.closure.size(); ++tidx) {
+            if (closure.closure[tidx] || !desc.lazy_closure[tidx].const_data_ptr()) {
+                // A host-side closure, or a transformation of constants: its memory depends on how the compiled
+                // function reads it (see is_read_by_host()), it is registered after the compilation.
+                continue;
+            }
+            // No NPU tensor type: the unmodified weights stay in coherent memory, which another device may import
+            closure.closure_uid[tidx] = m_weights_bank->registerLT(desc.lazy_closure[tidx], early_device->second);
+            desc.closure_registered_early[tidx] = true;
+            m_unmodified_weight_uids.insert(closure.closure_uid[tidx]);
+        }
+    }
+    m_weights_bank->evaluate_and_allocate_unmodified();
+    LOG_INFO("Done: " << m_unmodified_weight_uids.size() << " unmodified weights.");
+}
+
+void ov::npuw::CompiledModel::share_unmodified_weights() {
+    NPUW_ASSERT(m_shared_device_contexts.has_value());
+    LOG_INFO("SHARED_WEIGHTS: rebinding the models to the unmodified weights...");
+    LOG_BLOCK();
+    const auto& devices = m_shared_device_contexts.value();
+
+    // The submodels to compile: a device importing the bank's memory gets the context of its submodel
+    for (std::size_t idx = 0; idx < m_compiled_submodels.size(); ++idx) {
+        const auto& submodel = m_compiled_submodels[idx].model;
+        if (!submodel || m_compiled_submodels[idx].replaced_by.value_or(idx) != idx) {
+            continue;
+        }
+        auto rebind = m_weights_bank->share_unmodified_weights(submodel, devices, m_unmodified_weight_uids);
+        if (rebind.rebound_constants > 0) {
+            LOG_INFO("Subgraph[" << idx << "]: " << rebind.rebound_constants << " constants rebound");
+            m_submodel_sharing_contexts[submodel.get()] = std::move(rebind.context);
+        }
+    }
+
+    // The original model, for the consumer of the shared weights
+    if (m_model_to_share) {
+        auto rebind = m_weights_bank->share_unmodified_weights(m_model_to_share, devices, m_unmodified_weight_uids);
+        LOG_INFO(rebind.rebound_constants << " of " << rebind.eligible_constants << " eligible constants ("
+                                          << rebind.rebound_bytes << " bytes) of the model to share are rebound");
+        std::lock_guard guard(m_shared_weights_model_mutex);
+        m_shared_weights_model = SharedWeightsModel{std::move(m_model_to_share), std::move(rebind.context)};
+    }
+}
+
+std::optional<ov::npuw::SharedWeightsModel> ov::npuw::CompiledModel::take_shared_weights_model() {
+    std::lock_guard guard(m_shared_weights_model_mutex);
+    // Handed over: once the consumer has compiled it and dropped it, nothing here keeps its weights alive
+    auto shared = std::move(m_shared_weights_model);
+    m_shared_weights_model.reset();
+    return shared;
+}
+
 void ov::npuw::CompiledModel::finalize_weights_bank() {
     LOG_INFO("Finalizing weights bank...");
     auto finalize_weights = [&, this]() {
@@ -2071,9 +2186,17 @@ void ov::npuw::CompiledModel::finalize_weights_bank() {
                                             comp_model_desc.zerops.size());
 
             std::string preferred_device = submodel_device(real_idx);
+            if (!comp_model_desc.early_bank_device.empty() && comp_model_desc.early_bank_device != preferred_device) {
+                LOG_WARN("Subgraph[" << idx << "] runs on " << preferred_device << " while its unmodified weights were "
+                                     << "allocated for " << comp_model_desc.early_bank_device
+                                     << " before the compilation: they are used from there");
+            }
             for (std::size_t tidx = 0; tidx < comp_model_desc.lazy_closure.size(); ++tidx) {
                 if (comp_model_desc.closure.unsafe_get().closure[tidx]) {
                     continue;  // host-side closure
+                }
+                if (is_registered_early(comp_model_desc, tidx)) {
+                    continue;  // registered (and evaluated) before the compilation
                 }
                 ov::AnyMap params;
                 if (!this->is_read_by_host(idx, tidx) && ov::npuw::util::starts_with(preferred_device, "NPU")) {
@@ -2086,6 +2209,16 @@ void ov::npuw::CompiledModel::finalize_weights_bank() {
 
         // Evaluate and allocate all LazyTensors inside the bank
         m_weights_bank->evaluate_and_allocate();
+
+        // The unmodified weights evaluated before the compilation were kept attached for the transformations
+        // reading them: everything is evaluated now
+        for (auto& comp_model_desc : m_compiled_submodels) {
+            for (std::size_t tidx = 0; tidx < comp_model_desc.lazy_closure.size(); ++tidx) {
+                if (is_registered_early(comp_model_desc, tidx)) {
+                    comp_model_desc.lazy_closure[tidx].detach();
+                }
+            }
+        }
 
         // Set evaluated and allocated ov::Tensors to closures
         for (size_t idx = 0; idx < m_compiled_submodels.size(); ++idx) {
@@ -2107,7 +2240,9 @@ void ov::npuw::CompiledModel::finalize_weights_bank() {
                 }
                 const auto& uid = desc_closure.closure_uid[tidx];
                 NPUW_ASSERT(uid != -1);  // All tensors should be registered at this point
-                desc_closure.closure[tidx] = m_weights_bank->get(uid, submodel_device(real_idx));
+                const auto& bank_device = is_registered_early(comp_model_desc, tidx) ? comp_model_desc.early_bank_device
+                                                                                     : submodel_device(real_idx);
+                desc_closure.closure[tidx] = m_weights_bank->get(uid, bank_device);
                 // FIXME: find a more reliable way to do so
                 desc_closure.is_remote[tidx] = m_weights_bank->is_remote(uid);
             }
@@ -2581,6 +2716,14 @@ ov::SoPtr<ov::ICompiledModel> ov::npuw::CompiledModel::compile_submodel(const st
             device_config.insert(ov::internal::exclusive_async_requests(true));
         }
     }  // if(subgraphs > 1)
+
+    // A submodel rebound to the bank's memory (SHARED_WEIGHTS): a device consuming the sharing context imports it
+    // through the submodel's own context. The NPU keeps the bank's context, its weights are bound at run time.
+    if (const auto ctx = m_submodel_sharing_contexts.find(submodel.get());
+        ctx != m_submodel_sharing_contexts.end() && !ov::npuw::util::starts_with(device, "NPU") &&
+        device_config.count(ov::internal::model_sharing_context.name()) > 0) {
+        device_config[ov::internal::model_sharing_context.name()] = ctx->second;
+    }
     return core->compile_model(submodel, device, device_config);
 }
 

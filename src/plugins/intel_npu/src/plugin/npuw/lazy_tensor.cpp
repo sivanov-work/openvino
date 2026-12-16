@@ -868,6 +868,14 @@ std::vector<LazyTensor::Transform> LazyTensor::get_transformations() const {
     return transformations;
 }
 
+const void* LazyTensor::const_data_ptr() const {
+    if (!m_impl) {
+        return nullptr;
+    }
+    const auto* const_op = std::get_if<op::Const>(&m_impl->m_transform);
+    return const_op ? const_op->data_ptr() : nullptr;
+}
+
 void LazyTensor::detach() {
     if (m_impl) {
         m_impl->detach();

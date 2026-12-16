@@ -15,8 +15,12 @@
 #include "intel_npu/config/npuw.hpp"
 #include "logging.hpp"
 #include "openvino/core/parallel.hpp"
+#include "openvino/core/weight_sharing_util.hpp"
+#include "openvino/runtime/aligned_buffer.hpp"
 #include "openvino/runtime/intel_npu/remote_properties.hpp"
 #include "serialization.hpp"
+#include "shared_weights_assigner.hpp"
+#include "shared_weights_context_extractor.hpp"
 #include "util.hpp"
 
 using ov::npuw::weights::Bank;
@@ -237,14 +241,41 @@ void Bank::evaluate_and_allocate() {
         }
 
         if (device_for_alloc == "CPU") {
-            evaluate_cpu(device_bank, to_process);
+            evaluate_cpu(device_bank, to_process, true);
         } else {
-            evaluate_and_allocate_on_device(device_bank, to_process, device_for_alloc);
+            evaluate_and_allocate_on_device(device_bank, to_process, device_for_alloc, true);
         }
     }  // for (m_device_banks)
 }
 
-void Bank::evaluate_cpu(Bank::DeviceBank& device_bank, const std::vector<LazyTensor>& to_process) {
+void Bank::evaluate_and_allocate_unmodified() {
+    std::unique_lock guard(m_mutex);
+
+    for (auto&& bank : m_device_banks) {
+        const auto& device_for_alloc = bank.first;
+        auto& device_bank = bank.second;
+
+        std::vector<LazyTensor> to_process;
+        to_process.reserve(device_bank.storage.size());
+        for (const auto& el : device_bank.storage) {
+            // Only the pure `Const` LazyTensors not evaluated yet: the transformations of constants are left to
+            // evaluate_and_allocate()
+            if (el.second.lt.const_data_ptr() && !el.second.is_evaluated()) {
+                to_process.push_back(el.second.lt);
+            }
+        }
+
+        // Not detached: a transformation evaluated later may read the same constant (LazyTensor copies share
+        // their state), the owner detaches them once all is evaluated
+        if (device_for_alloc == "CPU") {
+            evaluate_cpu(device_bank, to_process, false);
+        } else {
+            evaluate_and_allocate_on_device(device_bank, to_process, device_for_alloc, false);
+        }
+    }  // for (m_device_banks)
+}
+
+void Bank::evaluate_cpu(Bank::DeviceBank& device_bank, const std::vector<LazyTensor>& to_process, bool detach) {
     // Note: not locking here. This is a private function, so Bank should handle the locks around it
     // as we lock in evaluate_and_allocate() now.
     ov::parallel_for(to_process.size(), [&](std::size_t idx) {
@@ -281,7 +312,9 @@ void Bank::evaluate_cpu(Bank::DeviceBank& device_bank, const std::vector<LazyTen
         }
         // Get ownership of the weights, might be a mmaped object during import
         t.copy_to(stored_tensor.tensor);
-        const_cast<LazyTensor&>(lt).detach();
+        if (detach) {
+            const_cast<LazyTensor&>(lt).detach();
+        }
     });
 }
 
@@ -294,7 +327,8 @@ void Bank::evaluate_cpu(Bank::DeviceBank& device_bank, const std::vector<LazyTen
 // evaluation and the bank access. But it requires additional rework.
 void Bank::evaluate_and_allocate_on_device(Bank::DeviceBank& device_bank,
                                            const std::vector<LazyTensor>& to_process,
-                                           const std::string& device) {
+                                           const std::string& device,
+                                           bool detach) {
     // Note: not locking here. This is a private function, so Bank should handle the locks around it
     // as we lock in evaluate_and_allocate() now.
     std::vector<TensorToAllocate> uids_to_allocated;
@@ -352,7 +386,9 @@ void Bank::evaluate_and_allocate_on_device(Bank::DeviceBank& device_bank,
         // Detach the evaluated LazyTensor from its memory here - when it is 100%
         // not needed anymore (transformations, if any, and copies are done)
         // Note: this is the non-CPU path!
-        const_cast<LazyTensor&>(stored_tensor.lt).detach();
+        if (detach) {
+            const_cast<LazyTensor&>(stored_tensor.lt).detach();
+        }
     });
 }
 
@@ -369,6 +405,100 @@ bool Bank::is_remote(int64_t uid) const {
         }
     }
     return false;
+}
+
+Bank::SharedWeightsRebind Bank::share_unmodified_weights(const std::shared_ptr<ov::Model>& model,
+                                                         const std::vector<std::string>& shared_device_contexts,
+                                                         const std::optional<std::unordered_set<int64_t>>& only_uids) {
+    NPUW_ASSERT(model && "Bank::share_unmodified_weights: model must not be null");
+    using ov::intel_npu::transformations::SharedWeightsAssigner;
+    using ov::intel_npu::transformations::SharedWeightsContextExtractor;
+
+    SharedWeightsRebind result;
+
+    // Index the shared sources of the unmodified (pure `Const`) weights by the data pointer of their constant.
+    // A constant of the model (or of a clone of it, clones share the buffer) points at the same data.
+    // The pointer comparison is safe as long as the model's constants were alive when the bank's weights were
+    // registered: then no other buffer could take their address. A bank shared by name with a model compiled
+    // earlier (whose constants are freed) breaks this assumption, the caller must not use it for such a bank.
+    // Type and shape are checked as well, as in LazyTensor's own identity. A LazyTensor is not built for the lookup:
+    // its `Const` constructor copies constants that have no weightless-cache attribute.
+    struct SharedSource {
+        ov::weight_sharing::WeightBuffer buffer;
+        LazyTensor::Meta meta;  // of the evaluated tensor: a detached LazyTensor cannot report it
+    };
+    std::unordered_map<const void*, SharedSource> sources_by_data_ptr;
+    {
+        // evaluate_and_allocate() holds m_mutex for the whole evaluation, so a running asynchronous evaluation
+        // finishes first. An evaluation that has not started yet is not waited for: its weights are skipped below,
+        // so the caller must wait for the evaluation it depends on before calling this method.
+        std::unique_lock guard(m_mutex);
+        if (!m_context) {
+            LOG_WARN("Bank '" << m_bank_name << "' has no weight sharing context, no weights can be shared");
+            result.context = std::make_shared<ov::weight_sharing::Context>();
+            return result;
+        }
+        const bool use_wc = wc_weights_requested();
+        for (const auto& [device, device_bank] : m_device_banks) {
+            for (const auto& [uid, stored] : device_bank.storage) {
+                if (only_uids && only_uids->count(uid) == 0) {
+                    continue;
+                }
+                const auto data_ptr = stored.lt.const_data_ptr();
+                if (!data_ptr || !stored.tensor) {
+                    // Transformed, or not evaluated yet (the source may exist but its data does not)
+                    continue;
+                }
+                if (device != "CPU" && use_wc && stored.params &&
+                    stored.params->count(ov::intel_npu::tensor_type.name())) {
+                    // Write-combined memory is not snooped: it must not be handed to another device
+                    continue;
+                }
+                const auto context_ids = ids_mapper.get_ov_context_ids(uid);
+                if (!context_ids) {
+                    continue;
+                }
+                const auto source = m_shared_sources.find(context_ids->first);
+                if (source == m_shared_sources.end() || !source->second) {
+                    continue;
+                }
+                sources_by_data_ptr.emplace(
+                    data_ptr,
+                    SharedSource{source->second, {stored.tensor.get_shape(), stored.tensor.get_element_type()}});
+            }
+        }
+    }
+
+    // The eligibility rules (size, element type, device compatibility) are the assigner's. One constant per
+    // source (default Options), as the bank keeps one weight per source.
+    SharedWeightsAssigner::Options options;
+    options.shared_device_contexts = shared_device_contexts;
+    SharedWeightsAssigner assigner(std::move(options));
+    auto collected = assigner.collect_and_partition(model);
+    result.eligible_constants = collected.statistic.collected_constants_count;
+
+    const auto rebound = assigner.rebind_constants_to_existing_sources(
+        std::move(collected.partitioned_constants),
+        [&](const ov::op::v0::Constant& constant) -> ov::weight_sharing::WeightBuffer {
+            const auto found = sources_by_data_ptr.find(constant.get_data_ptr());
+            if (found == sources_by_data_ptr.end() || found->second.meta.type != constant.get_element_type() ||
+                found->second.meta.shape != constant.get_shape()) {
+                return nullptr;
+            }
+            return found->second.buffer;
+        });
+    for (const auto& [source, constants] : rebound) {
+        result.rebound_constants += constants.size();
+        for (const auto& constant : constants) {
+            result.rebound_bytes += constant->get_byte_size();
+        }
+    }
+    result.context = SharedWeightsContextExtractor::extract_weight_sharing_context_for_import(rebound);
+
+    LOG_INFO("Bank '" << m_bank_name << "': rebound " << result.rebound_constants << " of " << result.eligible_constants
+                      << " eligible constants (" << result.rebound_bytes << " bytes) of model '"
+                      << model->get_friendly_name() << "' to the bank's shared sources");
+    return result;
 }
 
 void Bank::serialize(ov::npuw::orc::Stream& stream) {

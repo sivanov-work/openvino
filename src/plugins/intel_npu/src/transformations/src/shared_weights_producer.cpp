@@ -18,6 +18,14 @@ namespace ov {
 namespace intel_npu {
 namespace transformations {
 
+std::vector<std::string> parse_shared_device_contexts(const ov::Any& shared_weight_property) {
+    if (shared_weight_property.empty()) {
+        return {};
+    }
+    OPENVINO_ASSERT(shared_weight_property.is<std::string>(), "NPU shared weight property must be a std::string");
+    return ov::DeviceIDParser::get_hetero_devices(shared_weight_property.as<std::string>());
+}
+
 SharedWeightsResult assign_shared_weight_to_model_if_possible(const std::shared_ptr<ov::Model>& model,
                                                               const ov::Any& shared_weight_property) {
     OPENVINO_ASSERT(model, "Model for assigning shared weights must not be null");
@@ -25,10 +33,8 @@ SharedWeightsResult assign_shared_weight_to_model_if_possible(const std::shared_
         return {};
     }
 
-    OPENVINO_ASSERT(shared_weight_property.is<std::string>(), "NPU shared weight property must be a std::string");
-    auto shared_device_contexts = ov::DeviceIDParser::get_hetero_devices(shared_weight_property.as<std::string>());
     SharedWeightsAssigner::Options options;
-    options.shared_device_contexts = std::move(shared_device_contexts);
+    options.shared_device_contexts = parse_shared_device_contexts(shared_weight_property);
     SharedWeightsAssigner assigner(std::move(options));
     auto collect_result = assigner.collect_and_partition(model);
 

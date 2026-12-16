@@ -4,8 +4,10 @@
 
 #pragma once
 
+#include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 
 #include "compiled_model.hpp"
 #include "npuw_transformations/kv_axes_position.hpp"
@@ -87,6 +89,23 @@ public:
 
     std::shared_ptr<const ov::Model> get_runtime_model() const override;
 
+    // With SHARED_WEIGHTS="<devices>", every model (prefill, generate variants, lm_head) is shared: each stage
+    // rebinds its model, as it was before NPUW transformed it, to the weights bank's memory before compiling
+    // anything (see CompiledModel::take_shared_weights_model()). Compile each model on the other device with its
+    // context passed as ov::internal::model_sharing_context.
+    //
+    // Goal: one instance of each shared weight in memory, the bank's page-aligned one, imported by both devices.
+    // The shared copies replace the original weights: LLMCompiledModel releases every model holding the originals
+    // as soon as it is compiled, disables the run-time fallback that would keep them (unless explicitly enabled),
+    // and hints the originals to be evicted (mmap-backed weights stop occupying memory). What the caller holds is
+    // out of its reach: the caller must release its own ov::Model after compile_model(), otherwise a heap-loaded
+    // model keeps a second instance of every weight.
+    using SharedWeightsModel = ov::npuw::SharedWeightsModel;
+    // Hands the shared-weights models over to the consumer, which should drop each one once compiled: until then
+    // it keeps the original weights it does not share (transformed or ineligible ones) alive. Empty if sharing is
+    // off or if the models have already been taken.
+    std::vector<SharedWeightsModel> take_shared_weights_models();
+
     void set_property(const ov::AnyMap& properties) override;
     ov::Any get_property(const std::string& name) const override;
 
@@ -111,6 +130,9 @@ protected:
     std::shared_ptr<ov::ISyncInferRequest> create_encoder_embedding_infer_request();
     std::shared_ptr<ov::ISyncInferRequest> create_sync_infer_request() const override;
     void implement_properties();
+    // Collects the shared-weights model of a stage (SHARED_WEIGHTS)
+    void collect_shared_weights_model(const std::shared_ptr<ov::npuw::ICompiledModel_v0>& stage,
+                                      const char* stage_name);
 
     void serialize(std::ostream& stream, const ov::npuw::s11n::CompiledContext& ctx) const;
     static std::shared_ptr<LLMCompiledModel> deserialize(std::istream& stream,
@@ -151,6 +173,10 @@ protected:
     std::mutex m_set_property_mutex;
 
     CompiledModelFactory m_compiled_model_factory;
+
+    // Shared-weights models (SHARED_WEIGHTS). Kept alive until the consumer takes them.
+    std::vector<SharedWeightsModel> m_shared_weights_models;
+    mutable std::mutex m_shared_weights_models_mutex;
 
     // Multiple generate models with different static KV cache shapes (1K, 2K, 4K, 8K stepping)
     std::vector<std::shared_ptr<ov::npuw::ICompiledModel_v0>> m_generate_compiled_variants;

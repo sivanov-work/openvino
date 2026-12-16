@@ -32,6 +32,19 @@ SharedWeightsContextExtractor::WeightSharingContextPtr SharedWeightsContextExtra
     }
     return context;
 }
+
+SharedWeightsContextExtractor::WeightSharingContextPtr
+SharedWeightsContextExtractor::extract_weight_sharing_context_for_import(
+    const SharedSourcesWithConstants& collected_sources_with_constants) {
+    auto context = std::make_shared<ov::weight_sharing::Context>();
+    for (const auto& [source, constants] : collected_sources_with_constants) {
+        ov::weight_sharing::set_weight_source(*context, source);
+        for (const auto& constant : constants) {
+            ov::weight_sharing::set_constant(*context, *constant);
+        }
+    }
+    return context;
+}
 }  // namespace transformations
 }  // namespace intel_npu
 }  // namespace ov

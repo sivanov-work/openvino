@@ -9,6 +9,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -23,6 +24,7 @@
 #include "moe_transformations/moe_topology.hpp"
 #include "npuw_transformations/insert_vocab_sub128.hpp"
 #include "openvino/core/version.hpp"
+#include "openvino/core/weight_sharing_util.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/gather.hpp"
@@ -1909,6 +1911,134 @@ TEST_F(LLMCompiledModelFactoryOptionsTest, ImportReportsVersionMismatchForDiffer
     OV_EXPECT_THROW_HAS_SUBSTRING(ov::npuw::LLMCompiledModel::import_model(stream, m_plugin, {}),
                                   ov::Exception,
                                   "NPUW serialized by version 0.3");
+}
+
+// SHARED_WEIGHTS shares the unmodified weights of every model with the listed devices: every stage gets it, as
+// each one rebinds its model before compiling anything (see ov::npuw::CompiledModel::take_shared_weights_model()).
+TEST_F(LLMCompiledModelFactoryOptionsTest, SharedWeightsPropertyGivenToEveryStage) {
+    RecordingFactory recorder;
+    std::unique_ptr<ov::npuw::LLMCompiledModel> compiled;
+
+    ASSERT_NO_THROW(compiled = create_compiled_model(build_llm_model(),
+                                                     {{"SHARED_WEIGHTS", "NPU,GPU"}, {"NPUW_LLM_SHARED_HEAD", "YES"}},
+                                                     recorder));
+    ASSERT_NE(compiled, nullptr);
+    ASSERT_EQ(recorder.calls().size(), 3u);
+    for (const auto& call : recorder.calls()) {
+        expect_prop(call.props, "SHARED_WEIGHTS", "NPU,GPU");
+    }
+    // The mock stages share nothing
+    EXPECT_TRUE(compiled->take_shared_weights_models().empty());
+}
+
+TEST_F(LLMCompiledModelFactoryOptionsTest, SharedWeightsRejectsANonStringValue) {
+    RecordingFactory recorder;
+    EXPECT_ANY_THROW(create_compiled_model(build_llm_model(), {{"SHARED_WEIGHTS", 42}}, recorder));
+    EXPECT_TRUE(recorder.calls().empty());
+}
+
+TEST_F(LLMCompiledModelFactoryOptionsTest, NoSharedWeightsSharesNothing) {
+    RecordingFactory recorder;
+    std::unique_ptr<ov::npuw::LLMCompiledModel> compiled;
+
+    ASSERT_NO_THROW(compiled = create_compiled_model(build_llm_model(), {}, recorder));
+    for (const auto& call : recorder.calls()) {
+        expect_missing_prop(call.props, "SHARED_WEIGHTS");
+    }
+    EXPECT_TRUE(compiled->take_shared_weights_models().empty());
+}
+
+// A stage that may fall back to another device keeps its models, and the original weights with them
+TEST_F(LLMCompiledModelFactoryOptionsTest, SharedWeightsDisablesTheRuntimeFallbackOfEveryStage) {
+    RecordingFactory recorder;
+    std::unique_ptr<ov::npuw::LLMCompiledModel> compiled;
+
+    ASSERT_NO_THROW(compiled = create_compiled_model(build_llm_model(),
+                                                     {{"SHARED_WEIGHTS", "NPU,GPU"}, {"NPUW_LLM_SHARED_HEAD", "YES"}},
+                                                     recorder));
+    ASSERT_EQ(recorder.calls().size(), 3u);
+    for (const auto& call : recorder.calls()) {
+        expect_prop(call.props, "NPUW_FALLBACK_EXEC", "NO");
+    }
+}
+
+TEST_F(LLMCompiledModelFactoryOptionsTest, SharedWeightsKeepsAnExplicitlyEnabledRuntimeFallback) {
+    RecordingFactory recorder;
+    std::unique_ptr<ov::npuw::LLMCompiledModel> compiled;
+
+    ASSERT_NO_THROW(compiled = create_compiled_model(build_llm_model(),
+                                                     {{"SHARED_WEIGHTS", "NPU,GPU"}, {"NPUW_FALLBACK_EXEC", "YES"}},
+                                                     recorder));
+    for (const auto& call : recorder.calls()) {
+        expect_prop(call.props, "NPUW_FALLBACK_EXEC", "YES");
+    }
+}
+
+TEST_F(LLMCompiledModelFactoryOptionsTest, NoSharedWeightsKeepsTheDefaultRuntimeFallback) {
+    RecordingFactory recorder;
+    std::unique_ptr<ov::npuw::LLMCompiledModel> compiled;
+
+    ASSERT_NO_THROW(compiled = create_compiled_model(build_llm_model(), {}, recorder));
+    for (const auto& call : recorder.calls()) {
+        expect_missing_prop(call.props, "NPUW_FALLBACK_EXEC");
+    }
+}
+
+namespace {
+// A stage sharing its model as ov::npuw::CompiledModel does with SHARED_WEIGHTS (the rebind itself is tested with
+// the real CompiledModel)
+class SharingMockCompiledModel final : public ov::test::npuw::MockSubCompiledModel {
+public:
+    SharingMockCompiledModel(const std::shared_ptr<ov::Model>& model,
+                             const std::shared_ptr<const ov::IPlugin>& plugin,
+                             const ov::AnyMap& props)
+        : MockSubCompiledModel(model, plugin, props) {
+        if (props.count("SHARED_WEIGHTS") > 0) {
+            m_shared = ov::npuw::SharedWeightsModel{model->clone(), std::make_shared<ov::weight_sharing::Context>()};
+        }
+    }
+
+    std::optional<ov::npuw::SharedWeightsModel> take_shared_weights_model() override {
+        return std::exchange(m_shared, std::nullopt);
+    }
+
+private:
+    std::optional<ov::npuw::SharedWeightsModel> m_shared;
+};
+}  // namespace
+
+// Every stage (generate, prefill, lm_head) shares its model: LLMCompiledModel hands them all over, once
+TEST_F(LLMCompiledModelFactoryOptionsTest, SharedWeightsCollectsTheModelOfEveryStage) {
+    std::vector<std::string> stage_models;
+    ov::npuw::LLMCompiledModel::CompiledModelFactory factory =
+        [&](const std::shared_ptr<ov::Model>& model,
+            const std::shared_ptr<const ov::IPlugin>& plugin,
+            const ov::AnyMap& props) -> std::shared_ptr<ov::npuw::ICompiledModel_v0> {
+        stage_models.push_back(model->get_friendly_name());
+        return std::make_shared<SharingMockCompiledModel>(model, plugin, props);
+    };
+
+    auto props = base_props();
+    props["SHARED_WEIGHTS"] = std::string("NPU,GPU");
+    props["NPUW_LLM_SHARED_HEAD"] = std::string("YES");
+    std::unique_ptr<ov::npuw::LLMCompiledModel> compiled;
+    ASSERT_NO_THROW(compiled =
+                        std::make_unique<ov::npuw::LLMCompiledModel>(build_llm_model(), m_plugin, props, factory));
+    ASSERT_EQ(stage_models.size(), 3u);
+
+    auto shared = compiled->take_shared_weights_models();
+    ASSERT_EQ(shared.size(), stage_models.size());
+    std::vector<std::string> shared_models;
+    for (const auto& model : shared) {
+        ASSERT_NE(model.model, nullptr);
+        EXPECT_NE(model.context, nullptr);
+        shared_models.push_back(model.model->get_friendly_name());
+    }
+    std::sort(stage_models.begin(), stage_models.end());
+    std::sort(shared_models.begin(), shared_models.end());
+    EXPECT_EQ(shared_models, stage_models);
+    // REQUIREMENT: handed over, LLMCompiledModel keeps no reference to them
+    EXPECT_TRUE(compiled->take_shared_weights_models().empty());
 }
 
 }  // namespace

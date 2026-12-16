@@ -51,6 +51,14 @@ public:
     ICompiledModel(const std::shared_ptr<ov::Model>& model, const std::shared_ptr<const ov::IPlugin>& plugin);
 };
 
+// A model whose unmodified weights are rebound to the memory of a weights bank (SHARED_WEIGHTS), for another
+// device (e.g. GPU): compile `model` there with `context` passed as ov::internal::model_sharing_context so that the
+// device imports the bank's memory instead of copying those weights.
+struct SharedWeightsModel {
+    std::shared_ptr<ov::Model> model;
+    std::shared_ptr<ov::weight_sharing::Context> context;
+};
+
 // Minimum interface consumed by LLMCompiledModel from its sub-compiled models
 // (prefill / generate variants / lm_head). CompiledModel implements this in
 // production; tests can inject a lightweight mock that only overrides what it
@@ -75,6 +83,11 @@ public:
 
     // Serialization
     virtual void serialize(std::ostream& stream, const s11n::CompiledContext& ctx) const = 0;
+
+    // Weight sharing with another device (SHARED_WEIGHTS), see CompiledModel::take_shared_weights_model()
+    virtual std::optional<SharedWeightsModel> take_shared_weights_model() {
+        return std::nullopt;
+    }
 
     virtual ~ICompiledModel_v0() = default;
 };
@@ -145,6 +158,13 @@ public:
     void reconstruct_closure() override;
     void serialize(std::ostream& stream, const s11n::CompiledContext& ctx) const override;
 
+    // With SHARED_WEIGHTS="<devices>" in the properties, the model given to the constructor (as it was before any
+    // NPUW transformation) with its unmodified weights rebound to the weights bank's memory. The rebind is done
+    // before any submodel is compiled. Hands the model over: returns nullopt if sharing is off or if it has
+    // already been taken. The consumer should drop the model once compiled: until then it keeps the original
+    // weights it does not share (transformed or ineligible ones) alive.
+    std::optional<SharedWeightsModel> take_shared_weights_model() override;
+
 private:
     // FIXME: This class has many friends..
     friend struct CompiledModelDescTestAccessor;
@@ -159,6 +179,14 @@ private:
     friend class CompiledModelDescSerializationAccess;
     friend class GQACompiledModel;
 
+    // Devices to try for the compilation of a subgraph, by priority
+    std::vector<std::string> compilation_devices(std::size_t id,
+                                                 const std::map<std::size_t, std::string>& forced_sub_devices) const;
+    // First phase of the weights bank finalization, before the compilation (SHARED_WEIGHTS only): registers and
+    // evaluates the unmodified (pure `Const`) closures, on the first device each function is to be compiled for.
+    void evaluate_unmodified_weights(const std::map<std::size_t, std::string>& forced_sub_devices);
+    // Rebinds the submodels to compile, and the model to share, to the unmodified weights the bank has evaluated
+    void share_unmodified_weights();
     bool compile_for_success(std::size_t id, const std::vector<std::string>& devices);
     ov::SoPtr<ov::ICompiledModel> compile_submodel(const std::shared_ptr<ov::Model>& submodel,
                                                    const std::string& device);
@@ -314,6 +342,11 @@ private:
             std::vector<bool> is_remote;
         };
 
+        // Closures registered in the weights bank before the compilation (see evaluate_unmodified_weights()),
+        // on `early_bank_device`: their bank tensor stays there, whatever device the function lands on.
+        std::vector<bool> closure_registered_early;
+        std::string early_bank_device;
+
         // Need to wrap closure, since finalize_weights_bank() will
         // asynchronously evaluate weights and put them in closure.
         // Other functions of CompiledModel as well as InferRequest and
@@ -356,6 +389,17 @@ private:
     static void validate_submodels(const std::vector<CompiledModelDesc>& submodels);
 
     std::shared_ptr<ov::weight_sharing::Context> m_shared_ctx_ptr;
+
+    // SHARED_WEIGHTS: the devices the weights are shared with, if enabled
+    std::optional<std::vector<std::string>> m_shared_device_contexts;
+    // The original model, cloned before NPUW transforms it, to rebind for the consumer of the shared weights
+    std::shared_ptr<ov::Model> m_model_to_share;
+    // Uids of the unmodified weights this model registered before the compilation
+    std::unordered_set<int64_t> m_unmodified_weight_uids;
+    // Contexts of the submodels with rebound weights, for the devices importing them at compilation
+    std::unordered_map<const ov::Model*, std::shared_ptr<ov::weight_sharing::Context>> m_submodel_sharing_contexts;
+    std::optional<SharedWeightsModel> m_shared_weights_model;
+    std::mutex m_shared_weights_model_mutex;
 };
 
 struct CompiledModelDescTestAccessor {

@@ -64,6 +64,7 @@
 #include "partitioning/patterns/pre_compute.hpp"
 #include "partitioning/patterns/sdpa.hpp"
 #include "serialization.hpp"
+#include "shared_weights_producer.hpp"
 #include "transformations/convert_precision.hpp"
 #include "util.hpp"
 #include "whisper/prepare_whisper_model.hpp"
@@ -182,6 +183,21 @@ std::optional<ov::Any> pop_option(ov::AnyMap& config, const std::string& option_
         return found;
     }
     return std::nullopt;
+}
+
+// A stage that may fall back to another device at run time keeps its ov::Model alive (see
+// ov::npuw::CompiledModel::detach_memory()), and with it the original weights the shared weights must replace.
+// Disables the fallback unless the user explicitly asked for it.
+void disable_fallback_for_shared_weights(ov::AnyMap& stage_config, const char* stage_name) {
+    const auto it = stage_config.find("NPUW_FALLBACK_EXEC");
+    if (it != stage_config.end() && it->second.as<std::string>() != "NO") {
+        LOG_WARN("SHARED_WEIGHTS: NPUW_FALLBACK_EXEC is enabled for the "
+                 << stage_name
+                 << " stage: its models may "
+                    "keep the original weights alive next to the shared ones");
+        return;
+    }
+    stage_config["NPUW_FALLBACK_EXEC"] = "NO";
 }
 
 std::pair<bool, std::string> apply_weights_bank_name_if_not_exist(ov::AnyMap& config, const std::string& bank_name) {
@@ -760,6 +776,8 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
     split_llm_properties(properties, npuw_llm_props, other_props);
     const auto npudesc = extract_npu_descriptor(plugin, other_props);
     auto use_eagle_key = pop_option(other_props, std::string("NPUW_EAGLE"));
+    // Weight sharing with another device: given explicitly to every stage below, never serialized
+    auto shared_weights_opt = pop_option(other_props, std::string("SHARED_WEIGHTS"));
 
     // Remove map-valued section configs before m_cfg.update(any_copy(...)), since Config expects string options.
     auto prefill_config_opt = pop_option(npuw_llm_props, std::string("NPUW_LLM_PREFILL_CONFIG"));
@@ -875,6 +893,14 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
                         "Please use a larger chunk size.");
     }
 
+    // SHARED_WEIGHTS enables sharing the weights of every model (prefill, generate variants, lm_head) with the
+    // listed devices. Each stage does it, before compiling anything: see CompiledModel::take_shared_weights_model().
+    const bool share_weights_enabled = shared_weights_opt.has_value();
+    if (share_weights_enabled) {
+        // Validated here, before anything is compiled
+        ov::intel_npu::transformations::parse_shared_device_contexts(*shared_weights_opt);
+        LOG_INFO("SHARED_WEIGHTS: " << shared_weights_opt->as<std::string>());
+    }
     LOG_DEBUG("Creating kvcache model as clone of passed one.");
     auto kvcache_model = model->clone();
 
@@ -1398,6 +1424,14 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
         prefill_config["NPUW_FALLBACK_EXEC"] = "NO";
         generate_config["NPUW_FALLBACK_EXEC"] = "NO";
     }
+    // The shared weights must replace the original ones: no stage may keep a model holding them. The generate
+    // stage matters too: its models share the original constant buffers with the prefill model.
+    if (share_weights_enabled) {
+        disable_fallback_for_shared_weights(prefill_config, "prefill");
+        disable_fallback_for_shared_weights(generate_config, "generate");
+        prefill_config["SHARED_WEIGHTS"] = *shared_weights_opt;
+        generate_config["SHARED_WEIGHTS"] = *shared_weights_opt;
+    }
 
     if (m_is_whisper) {
         update_config_for_whisper(prefill_config);
@@ -1675,12 +1709,32 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
         }
     }
 
+    // With shared weights, every model is released right after its compilation: each one holds the original
+    // weights, which the bank's shared copies must replace. The bank's LazyTensors keep what is still to be
+    // evaluated.
+    const bool release_compiled_models = share_weights_enabled;
+
     // Compile multiple generate model variants with different sizes
     compile_generate_model_variants(generate_model_variants, plugin, generate_config);
+    if (release_compiled_models) {
+        generate_model_variants.clear();
+        kvcache_model.reset();
+    }
+    if (share_weights_enabled) {
+        for (const auto& generate_compiled : m_generate_compiled_variants) {
+            collect_shared_weights_model(generate_compiled, "generate");
+        }
+    }
 
     m_prefill_compiled = m_compiled_model_factory(prefill_model, plugin, prefill_config);
     NPUW_ASSERT(m_prefill_compiled && "Can't create ov::npuw::CompiledModel for passed prefill "
                                       "model and its config, please check passed config.");
+    if (release_compiled_models) {
+        prefill_model.reset();
+    }
+    if (share_weights_enabled) {
+        collect_shared_weights_model(m_prefill_compiled, "prefill");
+    }
     if (m_use_chunk_prefill) {
         LOG_VERB("Find all models outputs besides logits that have sequence dimension to handle in chunked prefill.");
         m_prefill_other_outs_seqdims =
@@ -1692,14 +1746,41 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
         LOG_INFO("LM Head config accepts the unique weights bank: " << (lm_head_applied ? "yes" : "no")
                                                                     << ", bank name: " << lm_head_bank_name);
         assign_model_sharing_context_for_bank(lm_head_config, lm_head_bank_name, shared_weight_ctx_per_bank);
+        if (share_weights_enabled) {
+            disable_fallback_for_shared_weights(lm_head_config, "lm_head");
+            lm_head_config["SHARED_WEIGHTS"] = *shared_weights_opt;
+        }
         m_lm_head_compiled = m_compiled_model_factory(lm_head_model, plugin, lm_head_config);
         NPUW_ASSERT(m_lm_head_compiled);
+        if (release_compiled_models) {
+            lm_head_model.reset();
+        }
+        if (share_weights_enabled) {
+            collect_shared_weights_model(m_lm_head_compiled, "lm_head");
+        }
     }
 
     implement_properties();
     resolve_continuous_prefill();
 
     LOG_DEBUG("Done");
+}
+
+void ov::npuw::LLMCompiledModel::collect_shared_weights_model(const std::shared_ptr<ov::npuw::ICompiledModel_v0>& stage,
+                                                              const char* stage_name) {
+    auto shared = stage->take_shared_weights_model();
+    if (!shared) {
+        LOG_WARN("SHARED_WEIGHTS: the weights of the " << stage_name << " stage are not shared");
+        return;
+    }
+    std::lock_guard guard(m_shared_weights_models_mutex);
+    m_shared_weights_models.push_back(std::move(*shared));
+}
+
+std::vector<ov::npuw::LLMCompiledModel::SharedWeightsModel> ov::npuw::LLMCompiledModel::take_shared_weights_models() {
+    std::lock_guard guard(m_shared_weights_models_mutex);
+    // Handed over: once the consumer has compiled them and dropped them, nothing here keeps their weights alive
+    return std::exchange(m_shared_weights_models, {});
 }
 
 ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& model,

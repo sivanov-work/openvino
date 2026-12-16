@@ -12,6 +12,7 @@
 #include <limits>
 #include <random>
 #include <sstream>
+#include <unordered_map>
 
 #include "openvino/core/except.hpp"
 #include "openvino/core/graph_util.hpp"
@@ -133,37 +134,16 @@ SharedSourcesWithConstants SharedWeightsAssigner::mutate_model_with_constant_sha
     SharedSourcesWithConstants shared_sources;
     for (auto& partition : owned_partitions) {
         auto shared_source = make_shared_source(partition);
-        // By consideration with ov::Core, the constant ID is a weight offset in the shared source buffer
-        // The offset allows distinguishing between different constants within the same shared source buffer.
-        // Thus the offsets as the constant IDs serves two purposes:
-        // 1. provides uniqueness of the constant in terms of source_id
-        // 2. keeps consecutive constants properly ordered within the shared source buffer.
+        // The constant ID is the constant's offset in the shared source, see replace_with_shared_constant()
         size_t constant_id = 0;
         std::vector<SharedConstant> shared_constants;
         for (auto& constant : partition) {
-            auto const_descriptor =
-                ::ov::create_base_descriptor(shared_source->get_descriptor()->get_id(), constant_id, shared_source);
-            auto constant_shared_buffer = std::make_shared<::ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(
-                shared_source->data_as<char>() + constant_id,
-                constant->get_byte_size(),
-                shared_source,
-                const_descriptor);
+            std::memcpy(shared_source->data_as<char>() + constant_id,
+                        constant->get_data_ptr(),
+                        constant->get_byte_size());
+            shared_constants.push_back(replace_with_shared_constant(constant, shared_source, constant_id));
             constant_id += get_constant_aligned_size(*constant);
-            auto shared_constant = std::make_shared<ov::op::v0::Constant>(constant->get_element_type(),
-                                                                          constant->get_shape(),
-                                                                          constant_shared_buffer);
-            shared_constant->set_friendly_name(constant->get_friendly_name());
-            ov::copy_runtime_info(constant, shared_constant);
-            std::memcpy(constant_shared_buffer->data(), constant->get_data_ptr(), constant->get_byte_size());
-
-            // Preserve the weightless-cache attribute: copy_runtime_info drops it (is_copyable()==false).
-            if (m_options.preserve_weightless_cache_attr) {
-                ov::copy_weightless_cache_attr(constant, shared_constant);
-            }
-
-            ov::replace_node(constant, shared_constant);
             ov::weight_sharing::Extension::hint_evict(*constant);
-            shared_constants.push_back(shared_constant);
             // Drop our reference to the original: its data can be freed now (unless other holders remain).
             constant.reset();
         }
@@ -171,6 +151,76 @@ SharedSourcesWithConstants SharedWeightsAssigner::mutate_model_with_constant_sha
         shared_sources.emplace_back(std::move(shared_source), std::move(shared_constants));
     }
     return shared_sources;
+}
+
+SharedSourcesWithConstants SharedWeightsAssigner::rebind_constants_to_existing_sources(
+    PartitionedConstants&& partitioned_constants,
+    const ExistingSourceFinder& find_source) {
+    OPENVINO_ASSERT(find_source, "The existing source finder must be set");
+    // Take ownership, as mutate_model_with_constant_sharing() does: the originals are released once replaced.
+    PartitionedConstants owned_partitions = std::move(partitioned_constants);
+
+    SharedSourcesWithConstants shared_sources;
+    // Clones of one constant share its data, hence its source: group their replacements under one entry
+    std::unordered_map<const ov::AlignedBuffer*, size_t> entry_by_source;
+    for (auto& partition : owned_partitions) {
+        OPENVINO_ASSERT(partition.size() == 1,
+                        "An existing shared source holds one constant: every partition must hold one constant, got ",
+                        partition.size());
+        auto& constant = partition.front();
+        const auto source = find_source(*constant);
+        if (!source) {
+            continue;
+        }
+        const auto descriptor = source->get_descriptor();
+        OPENVINO_ASSERT(descriptor && descriptor->get_id() != ov::weight_sharing::invalid_source_id,
+                        "An existing shared source must have a descriptor with a valid source ID");
+        OPENVINO_ASSERT(source->size() >= constant->get_byte_size(),
+                        "The existing shared source (",
+                        source->size(),
+                        " bytes) is smaller than the constant (",
+                        constant->get_byte_size(),
+                        " bytes)");
+
+        auto shared_constant = replace_with_shared_constant(constant, source, 0);
+        // The shared source replaces the original from now on: drop the original's resident pages (mmap-backed
+        // data) even if another holder (e.g. the user's model) keeps it mapped, and release our reference.
+        ov::weight_sharing::Extension::hint_evict(*constant);
+        constant.reset();
+        const auto [entry, inserted] = entry_by_source.emplace(source.get(), shared_sources.size());
+        if (inserted) {
+            shared_sources.emplace_back(source, std::vector<SharedConstant>{});
+        }
+        shared_sources[entry->second].second.push_back(std::move(shared_constant));
+    }
+    return shared_sources;
+}
+
+SharedConstant SharedWeightsAssigner::replace_with_shared_constant(const SharedConstant& constant,
+                                                                   const std::shared_ptr<ov::AlignedBuffer>& source,
+                                                                   size_t offset) const {
+    // By consideration with ov::Core, the constant ID is a weight offset in the shared source buffer.
+    // The offset allows distinguishing between different constants within the same shared source buffer.
+    // Thus the offsets as the constant IDs serves two purposes:
+    // 1. provides uniqueness of the constant in terms of source_id
+    // 2. keeps consecutive constants properly ordered within the shared source buffer.
+    auto const_descriptor = ::ov::create_base_descriptor(source->get_descriptor()->get_id(), offset, source);
+    auto constant_shared_buffer =
+        std::make_shared<::ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(source->data_as<char>() + offset,
+                                                                                 constant->get_byte_size(),
+                                                                                 source,
+                                                                                 const_descriptor);
+    auto shared_constant = std::make_shared<ov::op::v0::Constant>(constant->get_element_type(),
+                                                                  constant->get_shape(),
+                                                                  constant_shared_buffer);
+    shared_constant->set_friendly_name(constant->get_friendly_name());
+    ov::copy_runtime_info(constant, shared_constant);
+    // Preserve the weightless-cache attribute: copy_runtime_info drops it (is_copyable()==false).
+    if (m_options.preserve_weightless_cache_attr) {
+        ov::copy_weightless_cache_attr(constant, shared_constant);
+    }
+    ov::replace_node(constant, shared_constant);
+    return shared_constant;
 }
 
 bool SharedWeightsAssigner::constant_can_be_shared(const ov::op::v0::Constant& constant) const {
